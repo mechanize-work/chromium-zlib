@@ -183,26 +183,24 @@ local void slide_hash(deflate_state *s) {
     return;
 #endif
 
-    unsigned n, m;
-    Posf *p;
+    uInt i;
+    uInt n = s->hash_size;
+    Posf *p = s->head;
     uInt wsize = s->w_size;
 
-    n = s->hash_size;
-    p = &s->head[n];
-    do {
-        m = *--p;
-        *p = (Pos)(m >= wsize ? m - wsize : NIL);
-    } while (--n);
-    n = wsize;
+    for (i = 0; i < n; i++) {
+        unsigned m = p[i];
+        p[i] = (Pos)(m >= wsize ? m - wsize : NIL);
+    }
 #ifndef FASTEST
-    p = &s->prev[n];
-    do {
-        m = *--p;
-        *p = (Pos)(m >= wsize ? m - wsize : NIL);
+    p = s->prev;
+    for (i = 0; i < wsize; i++) {
+        unsigned m = p[i];
+        p[i] = (Pos)(m >= wsize ? m - wsize : NIL);
         /* If n is not on any hash chain, prev[n] is garbage but
          * its value will never be used.
          */
-    } while (--n);
+    }
 #endif
 }
 

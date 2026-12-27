@@ -70,13 +70,19 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
 #if defined(ADLER32_SIMD_SSSE3) || defined(ADLER32_SIMD_NEON) \
     || defined(ADLER32_SIMD_RVV)
 #if defined(ADLER32_SIMD_SSSE3)
-    if (buf != Z_NULL && len >= 64 && x86_cpu_enable_ssse3)
+    if (buf != Z_NULL) {
+        if (len >= 32 && x86_cpu_enable_avx2)
+            return adler32_simd_avx2_(adler, buf, len);
+        if (len >= 64 && x86_cpu_enable_ssse3)
+            return adler32_simd_(adler, buf, len);
+    }
 #elif defined(ADLER32_SIMD_NEON)
     if (buf != Z_NULL && len >= 64)
+        return adler32_simd_(adler, buf, len);
 #elif defined(ADLER32_SIMD_RVV)
     if (buf != Z_NULL && len >= 32 && riscv_cpu_enable_rvv)
-#endif
         return adler32_simd_(adler, buf, len);
+#endif
 #endif
 
     /* split Adler-32 into component sums */
@@ -125,6 +131,95 @@ uLong ZEXPORT adler32_z(uLong adler, const Bytef *buf, z_size_t len) {
         MOD28(sum2);            /* only added so many BASE's */
         return adler | (sum2 << 16);
     }
+
+    /*
+     * Portable 16-byte SWAR (SIMD Within A Register) scalar path for 64-bit
+     * little-endian targets (no intrinsics, strict-aliasing and alignment safe
+     * via memcpy).
+     *
+     * Derivation & overflow bounds (Regime A, exact mod BASE = 65521):
+     *   - Each 16-byte block is split into 4 x 16-bit lanes in ev0, od0, ev1, od1.
+     *   - Batch size n <= 255 blocks (255 * 16 = 4080 <= NMAX = 5552):
+     *       max lane sum = 255 * 255 = 65025 <= 65535 (no inter-lane carry).
+     *   - Per-block byte sum: (a0 + b0) + (a1 + b1) has each 16-bit lane <= 1020,
+     *     so multiplying by 0x0001000100010001ULL and shifting right 48 yields
+     *     the exact 16-byte sum (<= 4080 < 65536).
+     *   - Max sum2 before MOD: 4081 * 65535 + 255 * 4080 * 4081 / 2
+     *     = 2,390,408,415 < 2^32 - 1 (fits in 32-bit unsigned long).
+     */
+#if defined(STDC) && defined(Z_U8) && \
+    ((defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && \
+      __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_WIN32))
+    if (len >= 32) {
+        z_size_t blocks = len >> 4;
+        len &= 15;
+        while (blocks) {
+            unsigned long s1_start = adler;
+            unsigned long s1_run = 0;
+            unsigned long ps = 0;
+            Z_U8 ev0 = 0, od0 = 0, ev1 = 0, od1 = 0;
+            unsigned k;
+            n = 255U;
+            if (n > blocks)
+                n = (unsigned)blocks;
+            blocks -= n;
+
+            for (k = 0; k < n; k++) {
+                Z_U8 w0, w1, a0, b0, a1, b1, s;
+                memcpy(&w0, buf, 8);
+                memcpy(&w1, buf + 8, 8);
+                buf += 16;
+
+                ps += s1_run;
+                a0 = w0 & (Z_U8)0x00FF00FF00FF00FFULL;
+                b0 = (w0 >> 8) & (Z_U8)0x00FF00FF00FF00FFULL;
+                a1 = w1 & (Z_U8)0x00FF00FF00FF00FFULL;
+                b1 = (w1 >> 8) & (Z_U8)0x00FF00FF00FF00FFULL;
+                ev0 += a0;
+                od0 += b0;
+                ev1 += a1;
+                od1 += b1;
+                s = (a0 + b0) + (a1 + b1);
+                s1_run += (unsigned long)((s * (Z_U8)0x0001000100010001ULL) >> 48);
+            }
+
+            {
+                unsigned long sum_w =
+                    16UL * (unsigned long)(ev0 & 0xffffU) +
+                    15UL * (unsigned long)(od0 & 0xffffU) +
+                    14UL * (unsigned long)((ev0 >> 16) & 0xffffU) +
+                    13UL * (unsigned long)((od0 >> 16) & 0xffffU) +
+                    12UL * (unsigned long)((ev0 >> 32) & 0xffffU) +
+                    11UL * (unsigned long)((od0 >> 32) & 0xffffU) +
+                    10UL * (unsigned long)(ev0 >> 48) +
+                     9UL * (unsigned long)(od0 >> 48) +
+                     8UL * (unsigned long)(ev1 & 0xffffU) +
+                     7UL * (unsigned long)(od1 & 0xffffU) +
+                     6UL * (unsigned long)((ev1 >> 16) & 0xffffU) +
+                     5UL * (unsigned long)((od1 >> 16) & 0xffffU) +
+                     4UL * (unsigned long)((ev1 >> 32) & 0xffffU) +
+                     3UL * (unsigned long)((od1 >> 32) & 0xffffU) +
+                     2UL * (unsigned long)(ev1 >> 48) +
+                     1UL * (unsigned long)(od1 >> 48);
+
+                adler = s1_start + s1_run;
+                sum2 += 16UL * (unsigned long)n * s1_start + 16UL * ps + sum_w;
+                MOD(adler);
+                MOD(sum2);
+            }
+        }
+        if (len) {
+            while (len--) {
+                adler += *buf++;
+                sum2 += adler;
+            }
+            if (adler >= BASE)
+                adler -= BASE;
+            MOD28(sum2);
+        }
+        return adler | (sum2 << 16);
+    }
+#endif
 
     /* do length NMAX blocks -- requires just one modulo operation */
     while (len >= NMAX) {

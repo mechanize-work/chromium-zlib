@@ -181,7 +181,9 @@
 
 /* Symbols added by adler_simd.c */
 #define adler32_simd_ Cr_z_adler32_simd_
+#define adler32_simd_avx2_ Cr_z_adler32_simd_avx2_
 #define x86_cpu_enable_ssse3 Cr_z_x86_cpu_enable_ssse3
+#define x86_cpu_enable_avx2 Cr_z_x86_cpu_enable_avx2
 
 /* Symbols added by contrib/optimizations/inffast_chunk */
 #define inflate_fast_chunk_ Cr_z_inflate_fast_chunk_

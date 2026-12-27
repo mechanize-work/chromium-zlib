@@ -14,3 +14,10 @@ uint32_t ZLIB_INTERNAL adler32_simd_(
     uint32_t adler,
     const unsigned char *buf,
     z_size_t len);
+
+#if defined(ADLER32_SIMD_SSSE3)
+uint32_t ZLIB_INTERNAL adler32_simd_avx2_(
+    uint32_t adler,
+    const unsigned char *buf,
+    z_size_t len);
+#endif

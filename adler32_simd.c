@@ -51,7 +51,7 @@
 
 #if defined(ADLER32_SIMD_SSSE3)
 
-#include <tmmintrin.h>
+#include <immintrin.h>
 
 #if defined(__GNUC__)
 __attribute__((__target__("ssse3")))
@@ -196,6 +196,146 @@ uint32_t ZLIB_INTERNAL adler32_simd_(  /* SSSE3 */
     /*
      * Return the recombined sums.
      */
+    return s1 | (s2 << 16);
+}
+
+/*
+ * AVX2 256-bit Adler-32 kernel (64 bytes/iteration + 32-byte vector tail).
+ *
+ * Constant & overflow derivations (Regime A, exact mod BASE = 65521):
+ *   - BLOCK_SIZE = 64 bytes (two 32-byte AVX2 vectors b1, b2).
+ *   - MAX_BLOCKS = NMAX / 64 = 86 (86 * 64 = 5504 <= 5552 = NMAX).
+ *   - tap1 = [64, 63, ..., 33]: max _mm256_maddubs_epi16 pair sum is
+ *     255 * (64 + 63) = 32385 <= 32767 = INT16_MAX (zero signed saturation).
+ *   - tap2 = [32, 31, ..., 1]: max _mm256_maddubs_epi16 pair sum is
+ *     255 * (32 + 31) = 16065 <= 32767 = INT16_MAX.
+ *   - Per-lane _mm256_madd_epi16 accumulation over 86 blocks is at most
+ *     86 * (64260 + 31875) = 8,267,610 << 2^31.
+ *   - Even for worst-case unnormalized 16-bit seed (s1 = s2 = 65535) and
+ *     86 blocks of 0xFF bytes:
+ *       s1_total <= 65535 + 5504 * 255 = 1,469,055 < 2^32,
+ *       s2_total <= 5505 * 65535 + 255 * 5504 * 5505 / 2
+ *                 = 4,223,854,455 < 2^32 - 1.
+ *   - Therefore neither v_s1, v_ps, v_s2, nor final s1/s2 can overflow u32.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("avx2")))
+#endif
+uint32_t ZLIB_INTERNAL adler32_simd_avx2_(  /* AVX2 */
+    uint32_t adler,
+    const unsigned char *buf,
+    z_size_t len)
+{
+    uint32_t s1 = adler & 0xffffU;
+    uint32_t s2 = adler >> 16;
+
+    const __m256i tap1 = _mm256_setr_epi8(
+        64,63,62,61,60,59,58,57,56,55,54,53,52,51,50,49,
+        48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33);
+    const __m256i tap2 = _mm256_setr_epi8(
+        32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,
+        16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi16(1);
+
+    const unsigned BLOCK_SIZE = 64U;
+    z_size_t blocks = len >> 6;
+    len &= (BLOCK_SIZE - 1U);
+
+    while (blocks) {
+        unsigned n = NMAX / BLOCK_SIZE; /* 86 blocks = 5504 bytes <= NMAX */
+        if (n > blocks)
+            n = (unsigned)blocks;
+        blocks -= n;
+
+        __m256i v_ps = _mm256_setzero_si256();
+        __m256i v_s2 = _mm256_setzero_si256();
+        __m256i v_s1 = _mm256_setzero_si256();
+
+        uint32_t s1_start = s1;
+        unsigned m = n;
+
+        do {
+            const __m256i bytes1 = _mm256_loadu_si256((const __m256i *)(buf));
+            const __m256i bytes2 = _mm256_loadu_si256((const __m256i *)(buf + 32));
+            buf += BLOCK_SIZE;
+
+            v_ps = _mm256_add_epi32(v_ps, v_s1);
+
+            const __m256i sad1 = _mm256_sad_epu8(bytes1, zero);
+            const __m256i sad2 = _mm256_sad_epu8(bytes2, zero);
+            v_s1 = _mm256_add_epi32(v_s1, _mm256_add_epi32(sad1, sad2));
+
+            const __m256i mad1 = _mm256_maddubs_epi16(bytes1, tap1);
+            const __m256i mad2 = _mm256_maddubs_epi16(bytes2, tap2);
+            v_s2 = _mm256_add_epi32(v_s2, _mm256_madd_epi16(mad1, ones));
+            v_s2 = _mm256_add_epi32(v_s2, _mm256_madd_epi16(mad2, ones));
+        } while (--m);
+
+        v_s2 = _mm256_add_epi32(v_s2, _mm256_slli_epi32(v_ps, 6));
+
+        /* Horizontal reduction of four 64-bit SAD lanes in v_s1. */
+        __m128i s1_128 = _mm_add_epi32(_mm256_castsi256_si128(v_s1),
+                                       _mm256_extracti128_si256(v_s1, 1));
+        s1_128 = _mm_add_epi32(s1_128, _mm_shuffle_epi32(s1_128, _MM_SHUFFLE(1,0,3,2)));
+        s1 = s1_start + (uint32_t)_mm_cvtsi128_si32(s1_128);
+
+        /* Horizontal reduction of eight 32-bit lanes in v_s2. */
+        __m128i s2_128 = _mm_add_epi32(_mm256_castsi256_si128(v_s2),
+                                       _mm256_extracti128_si256(v_s2, 1));
+        s2_128 = _mm_add_epi32(s2_128, _mm_shuffle_epi32(s2_128, _MM_SHUFFLE(2,3,0,1)));
+        s2_128 = _mm_add_epi32(s2_128, _mm_shuffle_epi32(s2_128, _MM_SHUFFLE(1,0,3,2)));
+        s2 += 64U * n * s1_start + (uint32_t)_mm_cvtsi128_si32(s2_128);
+
+        s1 %= BASE;
+        s2 %= BASE;
+    }
+
+    /* Handle a 32-byte vector tail (also handles inputs of length 32..63). */
+    if (len >= 32U) {
+        const __m256i bytes1 = _mm256_loadu_si256((const __m256i *)(buf));
+        buf += 32;
+        len -= 32U;
+
+        const __m256i sad1 = _mm256_sad_epu8(bytes1, zero);
+        const __m256i mad1 = _mm256_madd_epi16(_mm256_maddubs_epi16(bytes1, tap2), ones);
+
+        __m128i s1_128 = _mm_add_epi32(_mm256_castsi256_si128(sad1),
+                                       _mm256_extracti128_si256(sad1, 1));
+        s1_128 = _mm_add_epi32(s1_128, _mm_shuffle_epi32(s1_128, _MM_SHUFFLE(1,0,3,2)));
+
+        __m128i s2_128 = _mm_add_epi32(_mm256_castsi256_si128(mad1),
+                                       _mm256_extracti128_si256(mad1, 1));
+        s2_128 = _mm_add_epi32(s2_128, _mm_shuffle_epi32(s2_128, _MM_SHUFFLE(2,3,0,1)));
+        s2_128 = _mm_add_epi32(s2_128, _mm_shuffle_epi32(s2_128, _MM_SHUFFLE(1,0,3,2)));
+
+        s2 += 32U * s1 + (uint32_t)_mm_cvtsi128_si32(s2_128);
+        s1 += (uint32_t)_mm_cvtsi128_si32(s1_128);
+        s1 %= BASE;
+        s2 %= BASE;
+    }
+
+    /* Handle remaining 0..31 bytes. */
+    if (len) {
+        if (len >= 16U) {
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            len -= 16U;
+        }
+        while (len--) {
+            s2 += (s1 += *buf++);
+        }
+        if (s1 >= BASE)
+            s1 -= BASE;
+        s2 %= BASE;
+    }
+
     return s1 | (s2 << 16);
 }
 

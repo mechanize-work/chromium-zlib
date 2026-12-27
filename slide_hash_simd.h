@@ -24,7 +24,8 @@
 
 #elif defined(DEFLATE_SLIDE_HASH_SSE2)
 
-#include <emmintrin.h>  /* SSE2 */
+#include <immintrin.h>  /* SSE2 / AVX2 */
+#include "cpu_features.h"
 
 #define Z_SLIDE_INIT_SIMD(wsize) _mm_set1_epi16((ush)(wsize))
 
@@ -35,6 +36,45 @@
         _mm_storeu_si128((__m128i *)(table + 0), vO); \
         table += 8; \
     }
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("avx2")))
+#endif
+local void slide_hash_avx2(
+    Posf *head, Posf *prev, const uInt w_size, const uInt hash_size) {
+    const __m256i vec_wsize = _mm256_set1_epi16((short)(ush)(w_size));
+    const Posf *end;
+    for (end = head + hash_size; head + 32 <= end; head += 32) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(head + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(head + 16));
+        v0 = _mm256_subs_epu16(v0, vec_wsize);
+        v1 = _mm256_subs_epu16(v1, vec_wsize);
+        _mm256_storeu_si256((__m256i *)(head + 0), v0);
+        _mm256_storeu_si256((__m256i *)(head + 16), v1);
+    }
+    for (; head < end; head += 16) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)head);
+        v = _mm256_subs_epu16(v, vec_wsize);
+        _mm256_storeu_si256((__m256i *)head, v);
+    }
+#ifndef FASTEST
+    for (end = prev + w_size; prev + 32 <= end; prev += 32) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(prev + 0));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(prev + 16));
+        v0 = _mm256_subs_epu16(v0, vec_wsize);
+        v1 = _mm256_subs_epu16(v1, vec_wsize);
+        _mm256_storeu_si256((__m256i *)(prev + 0), v0);
+        _mm256_storeu_si256((__m256i *)(prev + 16), v1);
+    }
+    for (; prev < end; prev += 16) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)prev);
+        v = _mm256_subs_epu16(v, vec_wsize);
+        _mm256_storeu_si256((__m256i *)prev, v);
+    }
+#else
+    (void)prev;
+#endif
+}
 
 typedef __m128i z_vec128i_u16x8_t;
 
@@ -91,6 +131,13 @@ local INLINE void slide_hash_simd(
         "Hash table size error: should be a multiple of 32 bytes");
     Assert(!((w_size * sizeof(prev[0])) & (32 - 1)),
         "Prev table size error: should be a multiple of 32 bytes");
+
+#if defined(DEFLATE_SLIDE_HASH_SSE2)
+    if (x86_cpu_enable_avx2) {
+        slide_hash_avx2(head, prev, w_size, hash_size);
+        return;
+    }
+#endif
 
     /*
      * Duplicate (ush)w_size in each uint16_t component of a 128-bit vector.

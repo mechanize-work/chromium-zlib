@@ -11,7 +11,8 @@
 #include <stdint.h>
 #if defined(_MSC_VER)
 #include <intrin.h>
-#elif defined(ADLER32_SIMD_SSSE3)
+#elif defined(ADLER32_SIMD_SSSE3) || defined(DEFLATE_SLIDE_HASH_SSE2) || \
+      defined(X86_NOT_WINDOWS)
 #include <cpuid.h>
 #endif
 
@@ -30,6 +31,7 @@ int ZLIB_INTERNAL arm_cpu_enable_pmull = 0;
 #endif
 int ZLIB_INTERNAL x86_cpu_enable_sse2 = 0;
 int ZLIB_INTERNAL x86_cpu_enable_ssse3 = 0;
+int ZLIB_INTERNAL x86_cpu_enable_avx2 = 0;
 int ZLIB_INTERNAL x86_cpu_enable_simd = 0;
 int ZLIB_INTERNAL x86_cpu_enable_avx512 = 0;
 
@@ -166,11 +168,18 @@ static void _cpu_check_features(void)
     int x86_cpu_has_ssse3;
     int x86_cpu_has_sse42;
     int x86_cpu_has_pclmulqdq;
+    int x86_cpu_has_osxsave;
+    int x86_cpu_has_avx;
     int abcd[4];
+    unsigned int max_leaf;
 
 #ifdef _MSC_VER
+    __cpuid(abcd, 0);
+    max_leaf = (unsigned int)abcd[0];
     __cpuid(abcd, 1);
 #else
+    __cpuid(0, abcd[0], abcd[1], abcd[2], abcd[3]);
+    max_leaf = (unsigned int)abcd[0];
     __cpuid(1, abcd[0], abcd[1], abcd[2], abcd[3]);
 #endif
 
@@ -178,6 +187,8 @@ static void _cpu_check_features(void)
     x86_cpu_has_ssse3 = abcd[2] & 0x000200;
     x86_cpu_has_sse42 = abcd[2] & 0x100000;
     x86_cpu_has_pclmulqdq = abcd[2] & 0x2;
+    x86_cpu_has_osxsave = abcd[2] & (1 << 27);
+    x86_cpu_has_avx = abcd[2] & (1 << 28);
 
     x86_cpu_enable_sse2 = x86_cpu_has_sse2;
 
@@ -186,6 +197,30 @@ static void _cpu_check_features(void)
     x86_cpu_enable_simd = x86_cpu_has_sse2 &&
                           x86_cpu_has_sse42 &&
                           x86_cpu_has_pclmulqdq;
+
+    /* AVX2 requires OSXSAVE + AVX in leaf 1 ECX, XCR0[2:1] == 0b11 via
+     * xgetbv(0) (OS preserves XMM/YMM state), and AVX2 (EBX bit 5) in
+     * leaf 7 subleaf 0.
+     */
+    if (max_leaf >= 7 && x86_cpu_has_osxsave && x86_cpu_has_avx) {
+        uint32_t xcr0_lo = 0;
+#ifdef _MSC_VER
+        xcr0_lo = (uint32_t)_xgetbv(0);
+#else
+        uint32_t xcr0_hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        (void)xcr0_hi;
+#endif
+        if ((xcr0_lo & 0x6U) == 0x6U) {
+            int leaf7[4] = {0, 0, 0, 0};
+#ifdef _MSC_VER
+            __cpuidex(leaf7, 7, 0);
+#else
+            __cpuid_count(7, 0, leaf7[0], leaf7[1], leaf7[2], leaf7[3]);
+#endif
+            x86_cpu_enable_avx2 = (leaf7[1] & (1 << 5)) != 0;
+        }
+    }
 
 #ifdef CRC32_SIMD_AVX512_PCLMUL
     x86_cpu_enable_avx512 = _xgetbv(0) & 0x00000040;
