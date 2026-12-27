@@ -13,6 +13,9 @@ extern int arm_cpu_enable_crc32;
 extern int arm_cpu_enable_pmull;
 extern int x86_cpu_enable_sse2;
 extern int x86_cpu_enable_ssse3;
+extern int x86_cpu_enable_avx2;
+extern int x86_cpu_enable_avx512_bw;
+extern int x86_cpu_enable_avx512_vnni;
 extern int x86_cpu_enable_simd;
 extern int x86_cpu_enable_avx512;
 
