@@ -20,4 +20,12 @@ uint32_t ZLIB_INTERNAL adler32_simd_avx2_(
     uint32_t adler,
     const unsigned char *buf,
     z_size_t len);
+uint32_t ZLIB_INTERNAL adler32_simd_avx512_bw_(
+    uint32_t adler,
+    const unsigned char *buf,
+    z_size_t len);
+uint32_t ZLIB_INTERNAL adler32_simd_avx512_vnni_(
+    uint32_t adler,
+    const unsigned char *buf,
+    z_size_t len);
 #endif

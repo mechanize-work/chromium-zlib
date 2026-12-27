@@ -76,6 +76,69 @@ local void slide_hash_avx2(
 #endif
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("avx512f,avx512bw,avx512vl")))
+#endif
+local void slide_hash_avx512(
+    Posf *head, Posf *prev, const uInt w_size, const uInt hash_size) {
+    const __m512i vec_wsize = _mm512_set1_epi16((short)(ush)(w_size));
+    const Posf *end;
+    for (end = head + hash_size; head + 128 <= end; head += 128) {
+        __m512i v0 = _mm512_loadu_si512((const __m512i *)(head + 0));
+        __m512i v1 = _mm512_loadu_si512((const __m512i *)(head + 32));
+        __m512i v2 = _mm512_loadu_si512((const __m512i *)(head + 64));
+        __m512i v3 = _mm512_loadu_si512((const __m512i *)(head + 96));
+        v0 = _mm512_subs_epu16(v0, vec_wsize);
+        v1 = _mm512_subs_epu16(v1, vec_wsize);
+        v2 = _mm512_subs_epu16(v2, vec_wsize);
+        v3 = _mm512_subs_epu16(v3, vec_wsize);
+        _mm512_storeu_si512((__m512i *)(head + 0), v0);
+        _mm512_storeu_si512((__m512i *)(head + 32), v1);
+        _mm512_storeu_si512((__m512i *)(head + 64), v2);
+        _mm512_storeu_si512((__m512i *)(head + 96), v3);
+    }
+    for (; head + 32 <= end; head += 32) {
+        __m512i v = _mm512_loadu_si512((const __m512i *)head);
+        v = _mm512_subs_epu16(v, vec_wsize);
+        _mm512_storeu_si512((__m512i *)head, v);
+    }
+    if (head < end) {
+        const __m256i vw256 = _mm512_castsi512_si256(vec_wsize);
+        __m256i v = _mm256_loadu_si256((const __m256i *)head);
+        v = _mm256_subs_epu16(v, vw256);
+        _mm256_storeu_si256((__m256i *)head, v);
+    }
+#ifndef FASTEST
+    for (end = prev + w_size; prev + 128 <= end; prev += 128) {
+        __m512i v0 = _mm512_loadu_si512((const __m512i *)(prev + 0));
+        __m512i v1 = _mm512_loadu_si512((const __m512i *)(prev + 32));
+        __m512i v2 = _mm512_loadu_si512((const __m512i *)(prev + 64));
+        __m512i v3 = _mm512_loadu_si512((const __m512i *)(prev + 96));
+        v0 = _mm512_subs_epu16(v0, vec_wsize);
+        v1 = _mm512_subs_epu16(v1, vec_wsize);
+        v2 = _mm512_subs_epu16(v2, vec_wsize);
+        v3 = _mm512_subs_epu16(v3, vec_wsize);
+        _mm512_storeu_si512((__m512i *)(prev + 0), v0);
+        _mm512_storeu_si512((__m512i *)(prev + 32), v1);
+        _mm512_storeu_si512((__m512i *)(prev + 64), v2);
+        _mm512_storeu_si512((__m512i *)(prev + 96), v3);
+    }
+    for (; prev + 32 <= end; prev += 32) {
+        __m512i v = _mm512_loadu_si512((const __m512i *)prev);
+        v = _mm512_subs_epu16(v, vec_wsize);
+        _mm512_storeu_si512((__m512i *)prev, v);
+    }
+    if (prev < end) {
+        const __m256i vw256 = _mm512_castsi512_si256(vec_wsize);
+        __m256i v = _mm256_loadu_si256((const __m256i *)prev);
+        v = _mm256_subs_epu16(v, vw256);
+        _mm256_storeu_si256((__m256i *)prev, v);
+    }
+#else
+    (void)prev;
+#endif
+}
+
 typedef __m128i z_vec128i_u16x8_t;
 
 #elif defined(DEFLATE_SLIDE_HASH_NEON)
@@ -133,6 +196,10 @@ local INLINE void slide_hash_simd(
         "Prev table size error: should be a multiple of 32 bytes");
 
 #if defined(DEFLATE_SLIDE_HASH_SSE2)
+    if (x86_cpu_enable_avx512_bw) {
+        slide_hash_avx512(head, prev, w_size, hash_size);
+        return;
+    }
     if (x86_cpu_enable_avx2) {
         slide_hash_avx2(head, prev, w_size, hash_size);
         return;

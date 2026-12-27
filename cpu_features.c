@@ -32,6 +32,8 @@ int ZLIB_INTERNAL arm_cpu_enable_pmull = 0;
 int ZLIB_INTERNAL x86_cpu_enable_sse2 = 0;
 int ZLIB_INTERNAL x86_cpu_enable_ssse3 = 0;
 int ZLIB_INTERNAL x86_cpu_enable_avx2 = 0;
+int ZLIB_INTERNAL x86_cpu_enable_avx512_bw = 0;
+int ZLIB_INTERNAL x86_cpu_enable_avx512_vnni = 0;
 int ZLIB_INTERNAL x86_cpu_enable_simd = 0;
 int ZLIB_INTERNAL x86_cpu_enable_avx512 = 0;
 
@@ -198,9 +200,13 @@ static void _cpu_check_features(void)
                           x86_cpu_has_sse42 &&
                           x86_cpu_has_pclmulqdq;
 
-    /* AVX2 requires OSXSAVE + AVX in leaf 1 ECX, XCR0[2:1] == 0b11 via
-     * xgetbv(0) (OS preserves XMM/YMM state), and AVX2 (EBX bit 5) in
-     * leaf 7 subleaf 0.
+    /* AVX2 and AVX-512 require OSXSAVE + AVX in leaf 1 ECX and OS XCR0 state
+     * via xgetbv(0):
+     *   - AVX2: XCR0[2:1] == 0x6 (XMM + YMM) and leaf 7 subleaf 0 EBX bit 5.
+     *   - AVX-512 BW/VL: XCR0[7:5,2:1] == 0xE6 (XMM + YMM + opmask + ZMM_Hi256
+     *     + Hi16_ZMM) and leaf 7 subleaf 0 EBX bits 16 (AVX512F), 30 (AVX512BW),
+     *     and 31 (AVX512VL).
+     *   - AVX-512 VNNI: AVX-512 BW/VL plus leaf 7 subleaf 0 ECX bit 11.
      */
     if (max_leaf >= 7 && x86_cpu_has_osxsave && x86_cpu_has_avx) {
         uint32_t xcr0_lo = 0;
@@ -218,7 +224,16 @@ static void _cpu_check_features(void)
 #else
             __cpuid_count(7, 0, leaf7[0], leaf7[1], leaf7[2], leaf7[3]);
 #endif
-            x86_cpu_enable_avx2 = (leaf7[1] & (1 << 5)) != 0;
+            x86_cpu_enable_avx2 = ((uint32_t)leaf7[1] & (1U << 5)) != 0;
+            if ((xcr0_lo & 0xE6U) == 0xE6U) {
+                const uint32_t avx512_bw_mask =
+                    (1U << 16) | (1U << 30) | (1U << 31);
+                if (((uint32_t)leaf7[1] & avx512_bw_mask) == avx512_bw_mask) {
+                    x86_cpu_enable_avx512_bw = 1;
+                    x86_cpu_enable_avx512_vnni =
+                        ((uint32_t)leaf7[2] & (1U << 11)) != 0;
+                }
+            }
         }
     }
 

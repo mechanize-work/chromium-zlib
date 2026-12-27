@@ -339,6 +339,332 @@ uint32_t ZLIB_INTERNAL adler32_simd_avx2_(  /* AVX2 */
     return s1 | (s2 << 16);
 }
 
+/*
+ * AVX-512 BW + VNNI helper for small inputs (<512 B) and <256 B tails.
+ * Separated as noinline so the 4x 256-byte hot loop keeps a minimal live ZMM
+ * working set (zero spills / minimal register moves in GCC and Clang).
+ */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("avx512f,avx512bw,avx512vl,avx512vnni"), noinline))
+#endif
+static uint32_t adler32_simd_avx512_vnni_tail_(
+    uint32_t s1,
+    uint32_t s2,
+    const unsigned char *buf,
+    z_size_t len)
+{
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i w64 = _mm512_setr_epi32(
+        0x3d3e3f40, 0x393a3b3c, 0x35363738, 0x31323334,
+        0x2d2e2f30, 0x292a2b2c, 0x25262728, 0x21222324,
+        0x1d1e1f20, 0x191a1b1c, 0x15161718, 0x11121314,
+        0x0d0e0f10, 0x090a0b0c, 0x05060708, 0x01020304);
+
+    if (len >= 64U) {
+        unsigned n = (unsigned)(len >> 6); /* len < 512 => n <= 7 */
+        len &= 63U;
+        __m512i v_s1 = zero, v_ps = zero, v_s2 = zero;
+        unsigned m = n;
+        do {
+            const __m512i b = _mm512_loadu_si512((const __m512i *)buf);
+            buf += 64;
+            v_ps = _mm512_add_epi32(v_ps, v_s1);
+            v_s1 = _mm512_dpbusd_epi32(v_s1, b, ones);
+            v_s2 = _mm512_dpbusd_epi32(v_s2, b, w64);
+        } while (--m);
+        v_s2 = _mm512_add_epi32(v_s2, _mm512_slli_epi32(v_ps, 6));
+        uint64_t sc = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(v_s1);
+        uint64_t sw = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(v_s2);
+        s2 = (uint32_t)((s2 + 64ULL * n * s1 + sw) % BASE);
+        s1 = (uint32_t)((s1 + sc) % BASE);
+    }
+
+    if (len >= 32U) {
+        const __m256i ones256 = _mm512_castsi512_si256(ones);
+        const __m256i w32 = _mm256_setr_epi32(
+            0x1d1e1f20, 0x191a1b1c, 0x15161718, 0x11121314,
+            0x0d0e0f10, 0x090a0b0c, 0x05060708, 0x01020304);
+        const __m256i b = _mm256_loadu_si256((const __m256i *)buf);
+        buf += 32;
+        len -= 32U;
+
+        const __m256i v1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), b, ones256);
+        const __m256i v2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), b, w32);
+
+        __m128i a1 = _mm_add_epi32(_mm256_castsi256_si128(v1),
+                                   _mm256_extracti128_si256(v1, 1));
+        a1 = _mm_add_epi32(a1, _mm_shuffle_epi32(a1, _MM_SHUFFLE(2,3,0,1)));
+        a1 = _mm_add_epi32(a1, _mm_shuffle_epi32(a1, _MM_SHUFFLE(1,0,3,2)));
+
+        __m128i a2 = _mm_add_epi32(_mm256_castsi256_si128(v2),
+                                   _mm256_extracti128_si256(v2, 1));
+        a2 = _mm_add_epi32(a2, _mm_shuffle_epi32(a2, _MM_SHUFFLE(2,3,0,1)));
+        a2 = _mm_add_epi32(a2, _mm_shuffle_epi32(a2, _MM_SHUFFLE(1,0,3,2)));
+
+        s2 += 32U * s1 + (uint32_t)_mm_cvtsi128_si32(a2);
+        s1 += (uint32_t)_mm_cvtsi128_si32(a1);
+        s1 %= BASE;
+        s2 %= BASE;
+    }
+
+    if (len) {
+        if (len >= 16U) {
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            len -= 16U;
+        }
+        while (len--) {
+            s2 += (s1 += *buf++);
+        }
+        if (s1 >= BASE)
+            s1 -= BASE;
+        s2 %= BASE;
+    }
+
+    return s1 | (s2 << 16);
+}
+
+/*
+ * AVX-512 BW + VNNI 512-bit Adler-32 kernel (4x unrolled = 256 bytes/iteration).
+ *
+ * Constant & overflow derivation (Regime A, exact mod BASE = 65521):
+ *   - Uses _mm512_dpbusd_epi32 (uint8 * int8 -> int32 accumulate) with:
+ *       ones = [1, 1, ..., 1]         (all int8 weights == 1 <= 127)
+ *       w64  = [64, 63, ..., 2, 1]    (all int8 weights <= 64 <= 127)
+ *     so zero signed-byte wrap or 16-bit saturation is possible.
+ *   - Each iteration processes four 64-byte vectors (b0, b1, b2, b3):
+ *       c0..c3 accumulate unweighted byte sums per 64B slot;
+ *       p0, p1 accumulate prefix sums of (c0+c2) and (c1+c3);
+ *       w0, w1 accumulate weighted byte sums (weights 64..1) across slots.
+ *     The intra-256B weight offsets (192*c0 + 128*c1 + 64*c2) are folded once
+ *     per batch via v_off = 3*c0 + 2*c1 + c2 shifted left by 6.
+ *   - Batch size n <= 256 iterations (256 * 256 = 65,536 bytes):
+ *     Even for all-0xFF input with unnormalized seed s1 = s2 = 65535:
+ *       * total c_sum across all 16 lanes <= 256 * 256 * 255 = 16,711,680 < 2^25
+ *       * total p_sum across all 16 lanes <= 256 * 255 * 256 * 255 / 2
+ *                                          = 2,130,739,200 < 2^31
+ *       * total w_sum + (v_off << 6) across all 16 lanes
+ *             <= 4 * 256 * 2080 * 255 + 64 * 6 * 256 * 64 * 255
+ *              = 543,129,600 + 1,604,321,280 = 2,147,450,880 < 2^31 (2,147,483,648)
+ *       * final s2 update in uint64_t: <= 5.52e11 << 2^64.
+ *     Every 32-bit lane and every 32-bit horizontal reduction stays strictly
+ *     below INT32_MAX (zero signed or unsigned 32-bit overflow).
+ */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("avx512f,avx512bw,avx512vl,avx512vnni")))
+#endif
+uint32_t ZLIB_INTERNAL adler32_simd_avx512_vnni_(  /* AVX-512 BW + VNNI */
+    uint32_t adler,
+    const unsigned char *buf,
+    z_size_t len)
+{
+    uint32_t s1 = adler & 0xffffU;
+    uint32_t s2 = adler >> 16;
+
+    if (len < 512U)
+        return adler32_simd_avx512_vnni_tail_(s1, s2, buf, len);
+
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i ones = _mm512_set1_epi8(1);
+    const __m512i w64 = _mm512_setr_epi32(
+        0x3d3e3f40, 0x393a3b3c, 0x35363738, 0x31323334,
+        0x2d2e2f30, 0x292a2b2c, 0x25262728, 0x21222324,
+        0x1d1e1f20, 0x191a1b1c, 0x15161718, 0x11121314,
+        0x0d0e0f10, 0x090a0b0c, 0x05060708, 0x01020304);
+
+    z_size_t blocks4 = len >> 8;
+    len &= 255U;
+
+    while (blocks4) {
+        unsigned n = 256U;
+        if (n > blocks4)
+            n = (unsigned)blocks4;
+        blocks4 -= n;
+
+        __m512i c0 = zero, c1 = zero, c2 = zero, c3 = zero;
+        __m512i p0 = zero, p1 = zero;
+        __m512i w0 = zero, w1 = zero;
+
+        unsigned m = n;
+        do {
+            const __m512i b0 = _mm512_loadu_si512((const __m512i *)(buf + 0));
+            const __m512i b1 = _mm512_loadu_si512((const __m512i *)(buf + 64));
+            const __m512i b2 = _mm512_loadu_si512((const __m512i *)(buf + 128));
+            const __m512i b3 = _mm512_loadu_si512((const __m512i *)(buf + 192));
+            buf += 256;
+
+            p0 = _mm512_add_epi32(p0, _mm512_add_epi32(c0, c2));
+            p1 = _mm512_add_epi32(p1, _mm512_add_epi32(c1, c3));
+
+            c0 = _mm512_dpbusd_epi32(c0, b0, ones);
+            w0 = _mm512_dpbusd_epi32(w0, b0, w64);
+            c1 = _mm512_dpbusd_epi32(c1, b1, ones);
+            w1 = _mm512_dpbusd_epi32(w1, b1, w64);
+            c2 = _mm512_dpbusd_epi32(c2, b2, ones);
+            w0 = _mm512_dpbusd_epi32(w0, b2, w64);
+            c3 = _mm512_dpbusd_epi32(c3, b3, ones);
+            w1 = _mm512_dpbusd_epi32(w1, b3, w64);
+        } while (--m);
+
+        const __m512i c01 = _mm512_add_epi32(c0, c1);
+        const __m512i c23 = _mm512_add_epi32(c2, c3);
+        const __m512i c_sum = _mm512_add_epi32(c01, c23);
+        const __m512i p_sum = _mm512_add_epi32(p0, p1);
+        /* v_off = 3*c0 + 2*c1 + c2 = 2*(c0 + c1) + (c0 + c2) */
+        const __m512i v_off = _mm512_add_epi32(_mm512_add_epi32(c01, c01),
+                                               _mm512_add_epi32(c0, c2));
+        const __m512i w_sum = _mm512_add_epi32(_mm512_add_epi32(w0, w1),
+                                               _mm512_slli_epi32(v_off, 6));
+
+        const uint64_t sc = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(c_sum);
+        const uint64_t sp = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(p_sum);
+        const uint64_t sw = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(w_sum);
+
+        s2 = (uint32_t)((s2 + 256ULL * n * s1 + 256ULL * sp + sw) % BASE);
+        s1 = (uint32_t)((s1 + sc) % BASE);
+    }
+
+    if (!len)
+        return s1 | (s2 << 16);
+    return adler32_simd_avx512_vnni_tail_(s1, s2, buf, len);
+}
+
+/*
+ * AVX-512F/BW/VL (non-VNNI) 512-bit Adler-32 fallback (2x unrolled = 128 B/iter).
+ * Used on AVX-512 CPUs without AVX512VNNI (e.g., Skylake-X / Cannon Lake).
+ * Uses _mm512_maddubs_epi16 (max pair = 255*(64+63) = 32,385 <= INT16_MAX) +
+ * _mm512_madd_epi16 + _mm512_sad_epu8 with batch n <= 256 (32 KB), keeping
+ * every 32-bit lane and horizontal reduction strictly below INT32_MAX.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((__target__("avx512f,avx512bw,avx512vl")))
+#endif
+uint32_t ZLIB_INTERNAL adler32_simd_avx512_bw_(  /* AVX-512 BW (non-VNNI) */
+    uint32_t adler,
+    const unsigned char *buf,
+    z_size_t len)
+{
+    uint32_t s1 = adler & 0xffffU;
+    uint32_t s2 = adler >> 16;
+
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i ones16 = _mm512_set1_epi16(1);
+    const __m512i w64 = _mm512_setr_epi32(
+        0x3d3e3f40, 0x393a3b3c, 0x35363738, 0x31323334,
+        0x2d2e2f30, 0x292a2b2c, 0x25262728, 0x21222324,
+        0x1d1e1f20, 0x191a1b1c, 0x15161718, 0x11121314,
+        0x0d0e0f10, 0x090a0b0c, 0x05060708, 0x01020304);
+
+    z_size_t blocks2 = len >> 7;
+    len &= 127U;
+
+    while (blocks2) {
+        unsigned n = 256U;
+        if (n > blocks2)
+            n = (unsigned)blocks2;
+        blocks2 -= n;
+
+        __m512i c0 = zero, c1 = zero;
+        __m512i p0 = zero, p1 = zero;
+        __m512i w0 = zero, w1 = zero;
+
+        unsigned m = n;
+        do {
+            const __m512i b0 = _mm512_loadu_si512((const __m512i *)(buf + 0));
+            const __m512i b1 = _mm512_loadu_si512((const __m512i *)(buf + 64));
+            buf += 128;
+
+            p0 = _mm512_add_epi32(p0, c0);
+            p1 = _mm512_add_epi32(p1, c1);
+            c0 = _mm512_add_epi32(c0, _mm512_sad_epu8(b0, zero));
+            c1 = _mm512_add_epi32(c1, _mm512_sad_epu8(b1, zero));
+
+            const __m512i m0 = _mm512_maddubs_epi16(b0, w64);
+            const __m512i m1 = _mm512_maddubs_epi16(b1, w64);
+            w0 = _mm512_add_epi32(w0, _mm512_madd_epi16(m0, ones16));
+            w1 = _mm512_add_epi32(w1, _mm512_madd_epi16(m1, ones16));
+        } while (--m);
+
+        const uint64_t sc0 = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(c0);
+        const uint64_t sc1 = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(c1);
+        const uint64_t sp = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(
+            _mm512_add_epi32(p0, p1));
+        const uint64_t sw = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(
+            _mm512_add_epi32(w0, w1));
+
+        s2 = (uint32_t)((s2 + 128ULL * n * s1 + 128ULL * sp + 64ULL * sc0 + sw) % BASE);
+        s1 = (uint32_t)((s1 + sc0 + sc1) % BASE);
+    }
+
+    if (len >= 64U) {
+        const __m512i b = _mm512_loadu_si512((const __m512i *)buf);
+        buf += 64;
+        len -= 64U;
+        const uint32_t sc = (uint32_t)_mm512_reduce_add_epi32(_mm512_sad_epu8(b, zero));
+        const uint32_t sw = (uint32_t)_mm512_reduce_add_epi32(
+            _mm512_madd_epi16(_mm512_maddubs_epi16(b, w64), ones16));
+        s2 = (s2 + 64U * s1 + sw) % BASE;
+        s1 = (s1 + sc) % BASE;
+    }
+
+    if (len >= 32U) {
+        const __m256i zero256 = _mm512_castsi512_si256(zero);
+        const __m256i ones256 = _mm512_castsi512_si256(ones16);
+        const __m256i w32 = _mm256_setr_epi32(
+            0x1d1e1f20, 0x191a1b1c, 0x15161718, 0x11121314,
+            0x0d0e0f10, 0x090a0b0c, 0x05060708, 0x01020304);
+        const __m256i b = _mm256_loadu_si256((const __m256i *)buf);
+        buf += 32;
+        len -= 32U;
+
+        const __m256i sad = _mm256_sad_epu8(b, zero256);
+        const __m256i mad = _mm256_madd_epi16(_mm256_maddubs_epi16(b, w32), ones256);
+
+        __m128i a1 = _mm_add_epi32(_mm256_castsi256_si128(sad),
+                                   _mm256_extracti128_si256(sad, 1));
+        a1 = _mm_add_epi32(a1, _mm_shuffle_epi32(a1, _MM_SHUFFLE(1,0,3,2)));
+
+        __m128i a2 = _mm_add_epi32(_mm256_castsi256_si128(mad),
+                                   _mm256_extracti128_si256(mad, 1));
+        a2 = _mm_add_epi32(a2, _mm_shuffle_epi32(a2, _MM_SHUFFLE(2,3,0,1)));
+        a2 = _mm_add_epi32(a2, _mm_shuffle_epi32(a2, _MM_SHUFFLE(1,0,3,2)));
+
+        s2 += 32U * s1 + (uint32_t)_mm_cvtsi128_si32(a2);
+        s1 += (uint32_t)_mm_cvtsi128_si32(a1);
+        s1 %= BASE;
+        s2 %= BASE;
+    }
+
+    if (len) {
+        if (len >= 16U) {
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            s2 += (s1 += *buf++); s2 += (s1 += *buf++);
+            len -= 16U;
+        }
+        while (len--) {
+            s2 += (s1 += *buf++);
+        }
+        if (s1 >= BASE)
+            s1 -= BASE;
+        s2 %= BASE;
+    }
+
+    return s1 | (s2 << 16);
+}
+
 #elif defined(ADLER32_SIMD_NEON)
 
 #include <arm_neon.h>
